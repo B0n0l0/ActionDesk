@@ -1,0 +1,167 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="referrer" content="no-referrer"><title>ActionDesk</title>
+<style>
+body{margin:2rem auto;padding:0 1rem;max-width:50rem;font:1rem/1.5 system-ui;color:#17283b;background:#eff5f8}section{background:#fff;padding:1.2rem;margin:1rem 0;border-radius:.75rem}textarea{box-sizing:border-box;width:100%;min-height:9rem;font:inherit}button,select{font:inherit;padding:.45rem;margin:.3rem}button{cursor:pointer}li{padding:.4rem}small{display:block;color:#43566b}p{white-space:pre-wrap}.task-high{border-left:.3rem solid #9b2d18;padding-left:.8rem;background:#fff5f1}.priority-badge{display:inline-block;font-size:.78rem;font-weight:700;background:#9b2d18;color:#fff;border-radius:.3rem;padding:.08rem .4rem;margin-right:.4rem}.unscheduled-warning{font-weight:700;color:#832c16}
+</style></head><body>
+<h1>ActionDesk</h1><p>Turn messy notes into tasks you can verify. Notes go only to your local model.</p>
+<section><h2>New note</h2><label for="note">Paste notes</label><textarea id="note" maxlength="6000"></textarea>
+<button id="analyse">Analyse with local AI</button><button id="manual">Add highlighted text as task</button><p id="message" role="status"></p>
+<div id="preview" hidden><h3>Review before saving</h3><p>AI priority is a suggestion based on the note, not a confirmed fact. Review and change it before saving.</p><p id="summary"></p><ul id="proposals"></ul><button id="save">Save selected tasks</button></div></section>
+<section><h2>Across all notes</h2><p>Open tasks first, ordered by priority (high, normal, low), then by due or planned date. Tasks without dates appear last within their priority level.</p><label for="filter">Show </label><select id="filter"><option value="all">All tasks</option><option value="open">Open tasks</option><option value="done">Done tasks</option></select><ul id="tasks"></ul></section>
+<script>
+const el = id => document.getElementById(id);
+let draft = null;
+async function call(path, payload) {
+  const r = await fetch(path, payload === undefined ? {} : {
+    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || "Request failed");
+  return data;
+}
+function detail(item){
+  return [item.owner || "Unassigned", item.due ? "Due: "+item.due : "No due date stated",
+          ...(item.planned ? ["Planned: "+item.planned] : []), item.priority+" priority"].join(" · ");
+}
+function localISO(day){
+  return [day.getFullYear(),String(day.getMonth()+1).padStart(2,"0"),String(day.getDate()).padStart(2,"0")].join("-");
+}
+function nextPlanningDate(saved, pending, today=new Date()){
+  const busy=new Set();
+  for(const t of [...saved.filter(t=>!t.done),...pending.filter(t=>t.selected!==false)]){
+    if(t.due)busy.add(t.due);
+    if(t.planned)busy.add(t.planned);
+  }
+  const day=new Date(today.getFullYear(),today.getMonth(),today.getDate(),12);
+  do{day.setDate(day.getDate()+1);}while(busy.has(localISO(day)));
+  return localISO(day);
+}
+function append(tag, parent, text) {
+  const node = document.createElement(tag); node.textContent = text; parent.append(node); return node;
+}
+async function refresh(){
+  const view=el("filter").value, tasks=await call("/tasks"), list=el("tasks");
+  list.replaceChildren();
+  const visible=tasks.filter(t=>view==="all" || (view==="done" ? t.done : !t.done));
+  if(!visible.length) append("li",list,"No tasks in this view.");
+  for(const item of visible){
+    const row=append("li",list,"");
+    if(!item.done && item.priority==="high"){
+      row.className="task-high";
+      const badge=append("span",row,"HIGH");
+      badge.className="priority-badge";
+    }
+    append("span",row,item.title);
+    append("small",row,detail(item));
+    if(!item.done && item.priority==="high" && !item.due && !item.planned){
+      const warning=append("small",row,"High priority — no date set. Review when this can be done.");
+      warning.className="unscheduled-warning";
+    }
+    append("small",row,"Source: "+item.evidence);
+    const button=append("button",row,item.done?"Reopen":"Mark done");
+    button.onclick=async()=>{try{await call("/status",{id:item.id,done:!item.done});await refresh();}catch(e){el("message").textContent=e.message;}};
+  }
+}
+function renderDraft(){
+    el("summary").textContent=draft.summary;
+    el("proposals").replaceChildren();
+    for(const item of draft.tasks){
+      const row=append("li",el("proposals"),"");
+      const label=append("label",row,""), check=document.createElement("input");
+      check.type="checkbox";check.checked=item.selected!==false;check.onchange=()=>{item.selected=check.checked;};label.append(check,document.createTextNode("Include task"));
+      const titleLabel=append("label",row," Title ");
+      const input=document.createElement("input");input.type="text";input.maxLength=160;
+      input.value=item.title;titleLabel.append(input);
+      const priorityLabel=append("label",row," Priority ");
+      const select=document.createElement("select");
+      for(const value of ["low","normal","high"]){const option=append("option",select,value);option.value=value;}
+      select.value=item.priority;priorityLabel.append(select);
+      input.oninput=()=>{item.title=input.value;};
+      select.onchange=()=>{item.priority=select.value;};
+      let dueInput;
+      for (const [key,labelText] of [["owner"," Owner "],["due"," Due (YYYY-MM-DD) "]]) {
+        const field=append("label",row,labelText), input=document.createElement("input");
+        input.type="text";input.maxLength=key==="owner"?80:10;input.value=item[key]||"";
+        field.append(input);input.oninput=()=>{item[key]=input.value||null;};
+        if(key==="due")dueInput=input;
+      }
+      const planLine=append("div",row,"");
+      const planLabel=append("label",planLine," Planned date (optional) ");
+      const plan=document.createElement("input");plan.type="date";plan.value=item.planned||"";
+      planLabel.append(plan);
+      const suggest=append("button",planLine,"Suggest next free day");
+      suggest.type="button";
+      const syncPlan=()=>{
+        const dated=Boolean(item.due);
+        if(dated){item.planned=null;plan.value="";}
+        plan.disabled=dated;suggest.disabled=dated;
+      };
+      plan.oninput=()=>{item.planned=plan.value||null;};
+      dueInput.oninput=()=>{item.due=dueInput.value||null;syncPlan();};
+      syncPlan();
+      suggest.onclick=async()=>{
+        const active=draft;
+        suggest.disabled=true;
+        try{
+          const saved=await call("/tasks");
+          if(draft!==active||item.due)return;
+          const pending=active.tasks.filter(t=>t!==item);
+          item.planned=nextPlanningDate(saved,pending);
+          plan.value=item.planned;
+          el("message").textContent="Suggested "+item.planned+" from open ActionDesk tasks only. Review any prerequisites; save to confirm or clear the planned date.";
+        }catch(e){el("message").textContent=e.message;}
+        finally{if(draft===active)suggest.disabled=Boolean(item.due);}
+      };
+      append("small",planLine,"A planning date is not a deadline. Suggestion starts tomorrow and skips days used by open ActionDesk tasks; it does not check your calendar.");
+      append("small",row,"Source: "+item.evidence);
+    }
+    el("save").disabled=!draft.tasks.length;
+    el("preview").hidden=false;
+}
+el("manual").onclick=()=>{
+  const field=el("note"), note=field.value;
+  const evidence=note.slice(field.selectionStart,field.selectionEnd).trim();
+  if(!evidence || evidence.length>500 || note.trim().length>6000){
+    el("message").textContent="Highlight 1–500 characters from your note first.";return;
+  }
+  if(draft && draft.note!==note){
+    el("message").textContent="The note changed. Save the reviewed draft or analyse the new note first.";return;
+  }
+  if(!draft)draft={note,summary:"Manual review",tasks:[]};
+  if(draft.tasks.length>=12){el("message").textContent="Save this batch before adding more tasks.";return;}
+  if(draft.tasks.some(item=>item.evidence===evidence)){
+    el("message").textContent="That excerpt is already in the review.";return;
+  }
+  draft.tasks.push({evidence,title:evidence.slice(0,160),owner:null,due:null,planned:null,priority:"normal"});
+  renderDraft();
+  el("message").textContent="Manual task added. Only enter names and ISO dates that appear in the highlighted evidence.";
+};
+el("analyse").onclick=async()=>{
+  const note=el("note").value, button=el("analyse");
+  draft=null; el("preview").hidden=true; button.disabled=true;
+  el("message").textContent="Analysing…";
+  try{
+    const result=await call("/extract",{note});
+    draft={...result,note};
+    renderDraft();
+    el("message").textContent=result.tasks.length ? "Review the proposed tasks against their source." : "No source-supported task candidates.";
+  }catch(e){el("message").textContent=e.message;}finally{button.disabled=false;}
+};
+el("save").onclick=async()=>{
+  if(!draft)return;
+  try{
+    const checks=[...el("proposals").querySelectorAll('input[type="checkbox"]')];
+    if(!checks.some(c=>c.checked)){el("message").textContent="Select at least one task.";return;}
+    const selected=draft.tasks.filter((_,i)=>checks[i].checked);
+    if(selected.some(t=>!t.title.trim())){el("message").textContent="Give each selected task a title.";return;}
+    if(selected.some(t=>t.owner && !t.evidence.toLowerCase().includes(t.owner.trim().toLowerCase()))){
+      el("message").textContent="An owner must appear in its source excerpt.";return;
+    }
+    if(selected.some(t=>t.due && (!/^\d{4}-\d{2}-\d{2}$/.test(t.due) || !t.evidence.includes(t.due)))){
+      el("message").textContent="A due date must be an explicit YYYY-MM-DD date in its source excerpt.";return;
+    }
+    await call("/save",{note:draft.note,tasks:selected});
+    draft=null;el("preview").hidden=true;el("message").textContent="Selected tasks saved.";await refresh();
+  }catch(e){el("message").textContent=e.message;}
+};
+el("filter").onchange=()=>refresh().catch(e=>el("message").textContent=e.message);
+refresh().catch(e=>el("message").textContent=e.message);
+</script></body></html>
